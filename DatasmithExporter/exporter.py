@@ -97,6 +97,89 @@ class UserSettings:
             logging.info('Set animation playback speed to default of 24.0 fps')
 
 
+class ExportOptionsDialog(QtWidgets.QDialog):
+    """
+    Dialog shown before export to let users choose what to include in the export,
+    and whether to export the full scene or selected nodes only.
+    """
+    def __init__(self, parent=None):
+        super(ExportOptionsDialog, self).__init__(parent)
+        self.setWindowTitle("Export to Datasmith - Options")
+        self.setMinimumWidth(320)
+        self.setModal(True)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(16, 16, 16, 16)
+
+        # --- Export content group ---
+        contentGroup = QtWidgets.QGroupBox("Export Content")
+        contentLayout = QtWidgets.QVBoxLayout(contentGroup)
+
+        self.chkGeometry = QtWidgets.QCheckBox("Geometry (FBX)")
+        self.chkGeometry.setChecked(True)
+        self.chkGeometry.setEnabled(False)  # Always required
+        self.chkGeometry.setToolTip("Geometry is always exported as it is the base of the FBX file")
+        contentLayout.addWidget(self.chkGeometry)
+
+        self.chkLights = QtWidgets.QCheckBox("Lights (.lights)")
+        self.chkLights.setChecked(True)
+        contentLayout.addWidget(self.chkLights)
+
+        self.chkMaterials = QtWidgets.QCheckBox("Materials & Textures (.mats)")
+        self.chkMaterials.setChecked(True)
+        contentLayout.addWidget(self.chkMaterials)
+
+        self.chkVariants = QtWidgets.QCheckBox("Variants (.var)")
+        self.chkVariants.setChecked(True)
+        contentLayout.addWidget(self.chkVariants)
+
+        self.chkAnimations = QtWidgets.QCheckBox("Animations (.clips)")
+        self.chkAnimations.setChecked(True)
+        contentLayout.addWidget(self.chkAnimations)
+
+        layout.addWidget(contentGroup)
+
+        # --- Selection group ---
+        selectionGroup = QtWidgets.QGroupBox("Export Scope")
+        selectionLayout = QtWidgets.QVBoxLayout(selectionGroup)
+
+        self.radioAll = QtWidgets.QRadioButton("Full Scene")
+        self.radioAll.setChecked(True)
+        selectionLayout.addWidget(self.radioAll)
+
+        self.radioSelected = QtWidgets.QRadioButton("Selected Nodes Only (VRED native dialog)")
+        self.radioSelected.setToolTip("Opens VRED's built-in FBX export dialog with full options")
+        selectionLayout.addWidget(self.radioSelected)
+
+        layout.addWidget(selectionGroup)
+
+        # --- Buttons ---
+        btnLayout = QtWidgets.QHBoxLayout()
+        btnLayout.addStretch()
+
+        self.btnCancel = QtWidgets.QPushButton("Cancel")
+        self.btnCancel.clicked.connect(self.reject)
+        btnLayout.addWidget(self.btnCancel)
+
+        self.btnExport = QtWidgets.QPushButton("Export...")
+        self.btnExport.setDefault(True)
+        self.btnExport.clicked.connect(self.accept)
+        btnLayout.addWidget(self.btnExport)
+
+        layout.addLayout(btnLayout)
+
+    def getOptions(self):
+        return {
+            'exportGeometry':   True,
+            'exportLights':     self.chkLights.isChecked(),
+            'exportMaterials':  self.chkMaterials.isChecked(),
+            'exportVariants':   self.chkVariants.isChecked(),
+            'exportAnimations': self.chkAnimations.isChecked(),
+            'selectedOnly':     self.radioSelected.isChecked(),
+        }
+
+
 class DatasmithFBXExporter():
     def __init__(self, mainWindow):
         self.mainWindow = mainWindow
@@ -1355,31 +1438,62 @@ class DatasmithFBXExporter():
         return len(nodesToFix)
 
     def isSceneDirty(self):
-        titleText = ' - Autodesk'
         windowTitle = self.mainWindow.windowTitle()
-
+        # Check for unsaved marker '*' anywhere before ' - Autodesk'
+        # Works for both English and Chinese VRED titles
         try:
-            starPos = windowTitle.rfind(titleText)
-            if starPos != -1:
-                if windowTitle[starPos-1] != '*':
-                    return False
+            autodeskPos = windowTitle.find('Autodesk')
+            if autodeskPos != -1:
+                titleBefore = windowTitle[:autodeskPos]
+                return '*' in titleBefore
         except:
             pass
+        # Fallback: assume not dirty
+        return False
 
-        return True
+    def triggerNativeExportSelected(self):
+        """
+        Triggers VRED's native 'Export Selected' menu action, which shows the
+        built-in FBX export dialog with all options (cameras, lights, environment, etc.)
+        """
+        mb = self.mainWindow.menuBar()
+        for action in mb.actions():
+            if '文件' in action.text() or 'File' in action.text():
+                for item in action.menu().actions():
+                    if '导出选定' in item.text() or 'Export Selected' in item.text():
+                        logging.info('Triggering native export selected: ' + item.text())
+                        item.trigger()
+                        return True
+        logging.warning('Could not find native Export Selected menu item')
+        return False
 
     def exportSceneDialog(self):
         """
-        Called when File->Export->Export to Datasmith... is called. Exports the scene FBX as well
-        as auxilliary files like the variants *.var file and the lights *.lights file, all with the
-        same name as the FBX file, exported on the same folder
+        Called when File->Export->Export to Datasmith... is called. Shows an export options
+        dialog before exporting the scene.
         """
-        # Open the file dialog to export the scene
+        dialog = ExportOptionsDialog(self.mainWindow)
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        options = dialog.getOptions()
+
         filename = vrFileDialog.getSaveFileName("Export scene", "", ["fbx(*.fbx)"], True)
         filename = str(QtCore.QDir.toNativeSeparators(filename))
-        self.exportScene(filename)
+        if not filename or filename.strip() == '':
+            return
+        self.exportScene(filename, options=options)
 
-    def exportScene(self, filename, isTest=False):
+    def exportScene(self, filename, isTest=False, options=None):
+        # Default options: export everything, full scene
+        if options is None:
+            options = {
+                'exportLights': True,
+                'exportMaterials': True,
+                'exportVariants': True,
+                'exportAnimations': True,
+                'exportGeometry': True,
+                'selectedOnly': False,
+            }
         if filename:
             filenameNoExt = os.path.splitext(filename)[0]
             originalMatNames = {}
@@ -1387,22 +1501,13 @@ class DatasmithFBXExporter():
             vred2UnrealNode = None
             exporterVersionNode = None
             savedvpbPath = ""
+            selectionTempVpb = ""
             exportCompleted = False
             userCanceled = False
             cameraTransform = None
 
             try:
-                if not isTest and self.isSceneDirty():
-                    msgBox = QMessageBox()
-                    msgBox.setText('The scene has unsaved changes, so it will be saved before exporting to Datasmith. Do you wish to proceed?\n')
-                    msgBox.setDetailedText('In order to extract all scene information with maximum fidelity, some operations are required which, due to limitations in the VRED API, are undoable or destructive to the scene.\n\nThe export process will automatically save, perform those changes, then reload the scene.')
-                    msgBox.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-                    msgBox.setDefaultButton(QMessageBox.No)
-                    msgBox.setIcon(QMessageBox.Icon.Warning)
-                    chosenOption = msgBox.exec_()
-                    if chosenOption != QMessageBox.Yes:
-                        userCanceled = True
-                        return
+                # Scene dirty check removed - export proceeds automatically
 
                 logging.info('=========================================')
                 logging.info('||      Starting Datasmith export      ||')
@@ -1423,7 +1528,16 @@ class DatasmithFBXExporter():
                 # API limitations
                 if not isTest and self.isSceneDirty():
                     logging.info('Saving temp scene file...')
-                    savedvpbPath, saveWorked = dsutils.save()
+                    # If scene has no associated vpb, save to Temp dir automatically
+                    currentPath = vrFileIO.getFileIOFilePath()
+                    if len(currentPath) == 0:
+                        import tempfile
+                        currentPath = os.path.join(tempfile.gettempdir(), '__ds_scene_tmp__.vpb')
+                        logging.info('No scene file found, saving to temp: ' + currentPath)
+                        savedvpbPath = currentPath
+                        saveWorked = vrFileIO.save(currentPath)
+                    else:
+                        savedvpbPath, saveWorked = dsutils.save()
                     if not saveWorked:
                         return
                 if len(savedvpbPath) == 0:
@@ -1434,6 +1548,48 @@ class DatasmithFBXExporter():
 
                 settings = UserSettings()
                 settings.tryFetchFromFile()
+
+                # For selected-only exports: save only the selected nodes to a temporary
+                # VPB file, then reload that VPB as the scene to export from.
+                # This uses VRED's own "save selection" capability and avoids any
+                # direct scene-tree manipulation (no delete, no reparent, no copy).
+                # The scene is always reloaded from savedvpbPath in the finally block
+                # so the temporary VPB is just a stepping stone.
+                if options.get('selectedOnly', False):
+                    logging.info('Exporting selected nodes only...')
+                    selectedNodes = list(vrScenegraphService.getSelectedNodes())
+                    if not selectedNodes:
+                        logging.warning('No nodes selected — falling back to full scene export')
+                    else:
+                        import tempfile
+                        import vrNodePtr as _vrNodePtr
+                        selectionTempVpb = os.path.join(tempfile.gettempdir(), '__ds_sel_tmp__.vpb')
+
+                        # Save selected geometry to temp vpb, then reload
+                        success = vrFileIO.saveSelectedGeometry(selectionTempVpb, False)
+                        if success:
+                            vrController.newScene()
+                            vrFileIO.load([selectionTempVpb], vrScenegraphService.getRootNode().getParent(), True, False)
+
+                            # Deactivate environment, cameras and material pool
+                            # (these nodes cannot be deleted, but FBX export skips inactive nodes)
+                            root = vrScenegraphService.getRootNode()
+                            try:
+                                envSwitch = vrScenegraphService.getEnvironmentGeometrySwitch()
+                                if envSwitch is not None:
+                                    _vrNodePtr.toNode(envSwitch.getObjectId()).setActive(False)
+                            except Exception:
+                                pass
+                            for child in list(root.getChildren()):
+                                if (child.isType(vrKernelServices.vrdCameraNode) or
+                                        child.isType(vrKernelServices.vrdMaterialPoolNode)):
+                                    try:
+                                        _vrNodePtr.toNode(child.getObjectId()).setActive(False)
+                                    except Exception:
+                                        pass
+                            logging.info('Scene ready with selected nodes only')
+                        else:
+                            logging.warning('saveSelectedGeometry failed — exporting full scene')
 
                 # Remove cloned and transformable root nodes
                 logging.info('Unsharing nodes...')
@@ -1454,12 +1610,16 @@ class DatasmithFBXExporter():
                 originalNodeNames = self.renameNodesAndKeepOriginals()
 
                 # Build an animation library so that we can keep track of clips and blocks
-                logging.info('Creating animation library...')
-                animLib = dsanim.catalogSceneAnimations(self.getUnitScaleFactorTocm(), settings.animBaseTime, settings.animPlayRate)
-                animLib.sanitize()
-                logging.info('Serializing animation library...')
-                with open(filenameNoExt + '.clips', 'w') as animFile:
-                    animLib.serialize(animFile)
+                animLib = None
+                if options.get('exportAnimations', True):
+                    logging.info('Creating animation library...')
+                    animLib = dsanim.catalogSceneAnimations(self.getUnitScaleFactorTocm(), settings.animBaseTime, settings.animPlayRate)
+                    animLib.sanitize()
+                    logging.info('Serializing animation library...')
+                    with open(filenameNoExt + '.clips', 'w') as animFile:
+                        animLib.serialize(animFile)
+                else:
+                    logging.info('Skipping animation export (disabled by user)')
 
                 # Emit empty nodes to signal metadata
                 exporterVersionStr = str(exporterVersion).replace('.', '_')
@@ -1471,63 +1631,75 @@ class DatasmithFBXExporter():
                 vrScenegraphService.createNode(vrKernelServices.vrScenegraphTypes.NodeType.TransformNode, exporterVersionNode, vredVersionStr)
 
                 # Extract transform variants from nodes that have them
-                logging.info('Extracting transform variants...')
-                transVariants = self.extractTransformVariants()
-                logging.debug('\tExtracted transform variants: ' + str(transVariants))
+                transVariants = {}
+                if options.get('exportVariants', True):
+                    logging.info('Extracting transform variants...')
+                    transVariants = self.extractTransformVariants()
+                    logging.debug('\tExtracted transform variants: ' + str(transVariants))
 
-                # Save variants file with a tmp extension
-                logging.info('Saving unprocessed variants file...')
-                filenameTemp = filenameNoExt + '.tmp'
-                vrVariantSets.saveVariants(filenameTemp)
+                    # Save variants file with a tmp extension
+                    logging.info('Saving unprocessed variants file...')
+                    filenameTemp = filenameNoExt + '.tmp'
+                    vrVariantSets.saveVariants(filenameTemp)
 
-                # Read the variants file back so that we can post-process it
-                logging.info('Reading back unprocessed variants file...')
-                varfileXML = ET.parse(filenameTemp)
-                xmlRoot = varfileXML.getroot()
+                    # Read the variants file back so that we can post-process it
+                    logging.info('Reading back unprocessed variants file...')
+                    varfileXML = ET.parse(filenameTemp)
+                    xmlRoot = varfileXML.getroot()
 
-                # Post-process VAR file
-                logging.info('Pre-processing variants file...')
-                self.removePreviewTags(xmlRoot)
-                self.renameNodesInVariantsFile(xmlRoot, originalNodeNames, transVariants)
-                if animLib is not None:
-                    self.renameClipsInVariantsFile(xmlRoot, animLib.ClipOriginalNamesToNewNames)
+                    # Post-process VAR file
+                    logging.info('Pre-processing variants file...')
+                    self.removePreviewTags(xmlRoot)
+                    self.renameNodesInVariantsFile(xmlRoot, originalNodeNames, transVariants)
+                    if animLib is not None:
+                        self.renameClipsInVariantsFile(xmlRoot, animLib.ClipOriginalNamesToNewNames)
 
-                # Post-process materials in variants file
-                logging.info('Injecting switch material users...')
-                originalMatNames = self.renameMatsAndKeepOriginals()
-                self.renameMaterialsInVariantsFile(xmlRoot, originalMatNames)
-                self.injectSwitchMaterialUsers(xmlRoot)
+                    # Post-process materials in variants file
+                    logging.info('Injecting switch material users...')
+                    originalMatNames = self.renameMatsAndKeepOriginals()
+                    self.renameMaterialsInVariantsFile(xmlRoot, originalMatNames)
+                    self.injectSwitchMaterialUsers(xmlRoot)
 
-                # Post-process variants file
-                self.sanitizeVariantNamesAndVariantSetRefs(xmlRoot)
-                self.injectTransformVariants(xmlRoot, transVariants)
-                self.sanitizeTransformVariantStateNames(xmlRoot, transVariants)
-                self.fixupXmlContents(xmlRoot)
+                    # Post-process variants file
+                    self.sanitizeVariantNamesAndVariantSetRefs(xmlRoot)
+                    self.injectTransformVariants(xmlRoot, transVariants)
+                    self.sanitizeTransformVariantStateNames(xmlRoot, transVariants)
+                    self.fixupXmlContents(xmlRoot)
 
-                # Write final var file
-                logging.info("Writing variants file '" + str(filenameNoExt) + ".var'...")
-                varfileXML.write(filenameNoExt + '.var')
+                    # Write final var file
+                    logging.info("Writing variants file '" + str(filenameNoExt) + ".var'...")
+                    varfileXML.write(filenameNoExt + '.var')
+                else:
+                    logging.info('Skipping variants export (disabled by user)')
+                    originalMatNames = self.renameMatsAndKeepOriginals()
 
                 # Save lights to lights file
-                logging.info("Writing lights file '" + str(filenameNoExt) + ".lights'...")
-                lights = self.extractLights()
-                self.writeLightsFile(filenameNoExt + '.lights', lights)
+                if options.get('exportLights', True):
+                    logging.info("Writing lights file '" + str(filenameNoExt) + ".lights'...")
+                    lights = self.extractLights()
+                    self.writeLightsFile(filenameNoExt + '.lights', lights)
+                else:
+                    logging.info('Skipping lights export (disabled by user)')
 
-                # Write textures
-                logging.info("Extracting material data...")
-                #API V2
-                mats = dsmat.extractMaterials(vrMaterialService.getAllMaterials())
-                rootFolder = os.path.split(filename)[0]
-                texFolder = os.path.join(rootFolder, 'Textures')
-                try:
-                    os.mkdir(texFolder)
-                except OSError:  # Dir already exists
-                    pass
-                self.writeTextures(texFolder, mats)
+                # Write textures and materials
+                if options.get('exportMaterials', True):
+                    logging.info("Extracting material data...")
+                    #API V2
+                    mats = dsmat.extractMaterials(vrMaterialService.getAllMaterials())
+                    rootFolder = os.path.split(filename)[0]
+                    texFolder = os.path.join(rootFolder, 'Textures')
+                    try:
+                        os.mkdir(texFolder)
+                    except OSError:  # Dir already exists
+                        pass
+                    self.writeTextures(texFolder, mats)
 
-                # Save materials to mat file
-                logging.info("Writing mat file '" + str(filenameNoExt) + ".mat'...")
-                self.writeMatFile(filenameNoExt + '.mats', mats)
+                    # Save materials to mat file
+                    logging.info("Writing mat file '" + str(filenameNoExt) + ".mats'...")
+                    self.writeMatFile(filenameNoExt + '.mats', mats)
+                else:
+                    logging.info('Skipping materials export (disabled by user)')
+                    mats = []
 
                 # Preserve unused Switch Material variants
                 # After injecting switch material users so temp nodes don't show
@@ -1545,7 +1717,9 @@ class DatasmithFBXExporter():
                 exportCompleted = True
 
             except Exception as e:
-                logging.error(e)
+                import traceback
+                logging.error('Export exception: ' + str(e))
+                logging.error(traceback.format_exc())
 
             finally:
                 if userCanceled:
@@ -1553,6 +1727,24 @@ class DatasmithFBXExporter():
 
                 if os.path.exists(filenameTemp):
                     os.remove(filenameTemp)
+
+
+                # Clean up temp selection vpb
+                if selectionTempVpb and os.path.exists(selectionTempVpb):
+                    try:
+                        os.remove(selectionTempVpb)
+                        logging.info('Removed temp selection VPB')
+                    except Exception:
+                        pass
+
+                # Clean up auto-generated scene temp vpb if it was created
+                import tempfile
+                autoTempVpb = os.path.join(tempfile.gettempdir(), '__ds_scene_tmp__.vpb')
+                if os.path.exists(autoTempVpb):
+                    try:
+                        os.remove(autoTempVpb)
+                    except Exception:
+                        pass
 
                 vrController.newScene()
                 if not isTest and len(savedvpbPath) > 0 and os.path.exists(savedvpbPath):
@@ -1578,3 +1770,4 @@ class DatasmithFBXExporter():
                 logging.info('VRED version: ' + str(self.getSafeVREDVersion()).replace('_', '.'))
 
                 return exportCompleted
+
